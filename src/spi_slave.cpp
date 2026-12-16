@@ -1,249 +1,415 @@
-
 #include "spi_slave.h"
 
+#include <Arduino.h>
 #include <string.h>
 
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
-#include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "esp_err.h"
 
-/* -------------------------------------------------
-   PIN CONFIGURATION
-------------------------------------------------- */
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 
-#define SPI_SLAVE_HOST       VSPI_HOST
 
-#define SPI_PIN_SCLK         18
-#define SPI_PIN_MOSI         23
-#define SPI_PIN_MISO         -1
+/* ======================================================
+   HARDWARE CONFIGURATION
+====================================================== */
 
-#define SPI_PIN_CS           27
-#define SPI_PIN_READY        26
+static constexpr spi_host_device_t SPI_HOST = SPI3_HOST;
 
-#define SPI_DMA_CHANNEL      SPI_DMA_CH_AUTO
+static constexpr gpio_num_t PIN_SCLK  = GPIO_NUM_18;
+static constexpr gpio_num_t PIN_MOSI  = GPIO_NUM_23;
+static constexpr gpio_num_t PIN_CS    = GPIO_NUM_27;
+static constexpr gpio_num_t PIN_READY = GPIO_NUM_26;
 
-/* -------------------------------------------------
-   CONFIGURATION
-------------------------------------------------- */
 
-#define SPI_TRANSFER_BYTES   SPI_BLOCK_SIZE
-#define SPI_TRANSFER_BITS    (SPI_TRANSFER_BYTES * 8)
+/* ======================================================
+   TRANSACTION CONFIGURATION
+====================================================== */
 
-/* -------------------------------------------------
-   GLOBAL DATA
-------------------------------------------------- */
+static constexpr size_t RX_CAPACITY =
+    SPI_BLOCK_SIZE + 4U;
 
-static uint8_t *rx_buffer = nullptr;
+static constexpr size_t EXPECTED_BITS =
+    SPI_BLOCK_SIZE * 8U;
+
+static constexpr size_t CAPACITY_BITS =
+    RX_CAPACITY * 8U;
+
+static_assert(
+    RX_CAPACITY % 4U == 0U,
+    "DMA buffer must be word aligned"
+);
+
+
+/* ======================================================
+   DMA BUFFER
+====================================================== */
+
+/*
+ * Static DMA-capable internal memory.
+ *
+ * Never access this buffer while a transaction
+ * belongs to the ESP-IDF driver.
+ */
+
+DMA_ATTR static uint8_t rx_buffer[RX_CAPACITY];
 
 static spi_slave_transaction_t transaction;
 
-static uint32_t received_blocks = 0;
+
+/* ======================================================
+   DRIVER STATE
+====================================================== */
+
+/* Owned by the Arduino loop context. */
 
 static bool initialized = false;
+static bool transaction_pending = false;
+static bool stopped = false;
 
-/* -------------------------------------------------
-   INITIALIZE SPI SLAVE
-------------------------------------------------- */
+
+/* ======================================================
+   INTERRUPT SYNCHRONIZATION
+====================================================== */
+
+/*
+ * Protect READY authorization between task and
+ * interrupt contexts.
+ */
+
+static portMUX_TYPE ready_mux =
+    portMUX_INITIALIZER_UNLOCKED;
+
+static bool allow_ready = false;
+
+
+/* ======================================================
+   SPI CALLBACKS
+====================================================== */
+
+/*
+ * Called when the SPI peripheral has been prepared.
+ */
+
+static void SPI_OnSetup(
+    spi_slave_transaction_t *trans
+)
+{
+    (void)trans;
+
+    portENTER_CRITICAL_ISR(&ready_mux);
+
+    gpio_set_level(
+        PIN_READY,
+        allow_ready ? 1 : 0
+    );
+
+    portEXIT_CRITICAL_ISR(&ready_mux);
+}
+
+
+/*
+ * Called when the SPI transaction finishes.
+ */
+
+static void SPI_OnComplete(
+    spi_slave_transaction_t *trans
+)
+{
+    (void)trans;
+
+    portENTER_CRITICAL_ISR(&ready_mux);
+
+    gpio_set_level(PIN_READY, 0);
+
+    portEXIT_CRITICAL_ISR(&ready_mux);
+}
+
+
+/* ======================================================
+   STOP DRIVER
+====================================================== */
+
+void SPI_Slave_Stop()
+{
+    stopped = true;
+
+    portENTER_CRITICAL(&ready_mux);
+
+    allow_ready = false;
+
+    gpio_set_level(PIN_READY, 0);
+
+    portEXIT_CRITICAL(&ready_mux);
+
+    /*
+     * An outstanding transaction is not cancelled here.
+     *
+     * Its descriptor and buffer remain allocated.
+     * Recovery requires a coordinated reset.
+     */
+}
+
+
+/* ======================================================
+   INITIALIZATION
+====================================================== */
 
 bool SPI_Slave_Init()
 {
-    esp_err_t ret;
-
-    /* READY must remain LOW during initialization */
-    pinMode(SPI_PIN_READY, OUTPUT);
-    digitalWrite(SPI_PIN_READY, LOW);
-
-    /* Allocate DMA-capable internal memory */
-    rx_buffer = (uint8_t*)heap_caps_malloc(
-        SPI_TRANSFER_BYTES,
-        MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL
-    );
-
-    if (rx_buffer == nullptr)
+    if (initialized || stopped)
     {
-        Serial.println("SPI: RX buffer allocation failed");
         return false;
     }
 
-    memset(rx_buffer, 0, SPI_TRANSFER_BYTES);
-    pinMode(SPI_PIN_CS, INPUT_PULLUP);
-    pinMode(SPI_PIN_SCLK, INPUT_PULLDOWN);
-    pinMode(SPI_PIN_MOSI, INPUT_PULLDOWN);
+    /* READY must remain LOW during initialization. */
+
+    pinMode(PIN_READY, OUTPUT);
+    digitalWrite(PIN_READY, LOW);
+
+    /* Defined input levels before SPI initialization. */
+
+    pinMode(PIN_CS, INPUT_PULLUP);
+    pinMode(PIN_SCLK, INPUT_PULLDOWN);
+    pinMode(PIN_MOSI, INPUT_PULLDOWN);
+
 
     /* SPI bus configuration */
+
     spi_bus_config_t bus_config = {};
 
-    bus_config.mosi_io_num = SPI_PIN_MOSI;
-    bus_config.miso_io_num = SPI_PIN_MISO;
-    bus_config.sclk_io_num = SPI_PIN_SCLK;
+    bus_config.mosi_io_num = PIN_MOSI;
+    bus_config.miso_io_num = -1;
+    bus_config.sclk_io_num = PIN_SCLK;
 
     bus_config.quadwp_io_num = -1;
     bus_config.quadhd_io_num = -1;
 
-    bus_config.max_transfer_sz = SPI_TRANSFER_BYTES;
+    bus_config.data4_io_num = -1;
+    bus_config.data5_io_num = -1;
+    bus_config.data6_io_num = -1;
+    bus_config.data7_io_num = -1;
+
+    bus_config.max_transfer_sz = RX_CAPACITY;
+
+    bus_config.flags = 0;
+
+    /*
+     * Do not enable ESP_INTR_FLAG_IRAM.
+     * This prototype does not guarantee that the
+     * complete callback path is IRAM-safe.
+     */
+
+    bus_config.intr_flags = 0;
+
 
     /* SPI slave configuration */
+
     spi_slave_interface_config_t slave_config = {};
 
-    slave_config.spics_io_num = SPI_PIN_CS;
-    slave_config.flags = 0;
-    slave_config.queue_size = 1;
-    slave_config.mode = 1;   // SPI MODE 1
+    slave_config.spics_io_num = PIN_CS;
 
-    /* Initialize VSPI as slave with DMA */
-    ret = spi_slave_initialize(
-        SPI_SLAVE_HOST,
+    slave_config.flags = 0;
+
+    slave_config.queue_size = 1;
+
+    slave_config.mode = 1;
+
+    slave_config.post_setup_cb = SPI_OnSetup;
+
+    slave_config.post_trans_cb = SPI_OnComplete;
+
+
+    /* Initialize SPI peripheral with DMA */
+
+    esp_err_t result = spi_slave_initialize(
+        SPI_HOST,
         &bus_config,
         &slave_config,
-        SPI_DMA_CHANNEL
+        SPI_DMA_CH_AUTO
     );
 
-    if (ret != ESP_OK)
+    if (result != ESP_OK)
     {
         Serial.printf(
-            "SPI initialization failed: %s\n",
-            esp_err_to_name(ret)
+            "SPI init error: %s\r\n",
+            esp_err_to_name(result)
         );
 
-        heap_caps_free(rx_buffer);
-        rx_buffer = nullptr;
+        SPI_Slave_Stop();
 
         return false;
     }
 
-    memset(&transaction, 0, sizeof(transaction));
 
-    transaction.length = SPI_TRANSFER_BITS;
-    transaction.rx_buffer = rx_buffer;
-    transaction.tx_buffer = nullptr;
+    /* Initialize transaction descriptor */
+
+    memset(
+        &transaction,
+        0,
+        sizeof(transaction)
+    );
+
+    transaction_pending = false;
+
+    portENTER_CRITICAL(&ready_mux);
+
+    allow_ready = true;
+
+    portEXIT_CRITICAL(&ready_mux);
 
     initialized = true;
 
-    Serial.println("SPI slave initialized successfully");
-
     return true;
 }
 
-/* -------------------------------------------------
-   QUEUE NEXT TRANSACTION
-------------------------------------------------- */
 
-static bool SPI_Slave_QueueTransaction()
+/* ======================================================
+   NON-BLOCKING RECEPTION
+====================================================== */
+
+SPI_RxResult SPI_Slave_Poll()
 {
-    esp_err_t ret;
+    if (!initialized || stopped)
+    {
+        return {
+            SPI_RxStatus::DriverError,
+            nullptr,
+            0,
+            ESP_ERR_INVALID_STATE
+        };
+    }
 
-    memset(&transaction, 0, sizeof(transaction));
 
-    transaction.length = SPI_TRANSFER_BITS;
+    /* --------------------------------------------------
+       Queue a transaction only when none is pending
+    -------------------------------------------------- */
 
-    transaction.rx_buffer = rx_buffer;
+    if (!transaction_pending)
+    {
+        memset(
+            &transaction,
+            0,
+            sizeof(transaction)
+        );
 
-    /* We only receive data from STM32 */
-    transaction.tx_buffer = nullptr;
+        transaction.length = CAPACITY_BITS;
 
-    ret = spi_slave_queue_trans(
-        SPI_SLAVE_HOST,
-        &transaction,
-        portMAX_DELAY
+        transaction.rx_buffer = rx_buffer;
+
+        transaction.tx_buffer = nullptr;
+
+
+        esp_err_t result = spi_slave_queue_trans(
+            SPI_HOST,
+            &transaction,
+            0
+        );
+
+        if (result != ESP_OK)
+        {
+            SPI_Slave_Stop();
+
+            return {
+                SPI_RxStatus::DriverError,
+                nullptr,
+                0,
+                result
+            };
+        }
+
+        transaction_pending = true;
+    }
+
+
+    /* --------------------------------------------------
+       Check whether the transaction has finished
+    -------------------------------------------------- */
+
+    spi_slave_transaction_t *completed = nullptr;
+
+    esp_err_t result = spi_slave_get_trans_result(
+        SPI_HOST,
+        &completed,
+        0
     );
 
-    if (ret != ESP_OK)
-    {
-        Serial.printf(
-            "SPI queue error: %s\n",
-            esp_err_to_name(ret)
-        );
 
-        return false;
+    /* STM32 has not finished transmitting yet. */
+
+    if (result == ESP_ERR_TIMEOUT)
+    {
+        return {
+            SPI_RxStatus::Pending,
+            nullptr,
+            0,
+            ESP_OK
+        };
     }
+
+
+    /* Unexpected driver failure */
+
+    if (result != ESP_OK)
+    {
+        SPI_Slave_Stop();
+
+        return {
+            SPI_RxStatus::DriverError,
+            nullptr,
+            0,
+            result
+        };
+    }
+
+
+    /* Validate returned transaction descriptor */
+
+    if (completed != &transaction)
+    {
+        SPI_Slave_Stop();
+
+        return {
+            SPI_RxStatus::DriverError,
+            nullptr,
+            0,
+            ESP_ERR_INVALID_STATE
+        };
+    }
+
 
     /*
-     * The transaction is now queued.
-     * ESP32 can safely signal READY.
+     * DMA buffer ownership returns to the application.
      */
-    digitalWrite(SPI_PIN_READY, HIGH);
 
-    return true;
-}
+    transaction_pending = false;
 
-/* -------------------------------------------------
-   RECEIVE ONE BLOCK
-------------------------------------------------- */
+    size_t actual_bits = completed->trans_len;
 
-bool SPI_Slave_ReceiveBlock()
-{
-    if (!initialized)
-        return false;
 
-    /*
-     * Queue transaction before asserting READY.
-     */
-    if (!SPI_Slave_QueueTransaction())
+    /* Enforce fixed transaction length */
+
+    if (actual_bits != EXPECTED_BITS)
     {
-        digitalWrite(SPI_PIN_READY, LOW);
-        return false;
+        SPI_Slave_Stop();
+
+        return {
+            SPI_RxStatus::InvalidLength,
+            nullptr,
+            actual_bits,
+            ESP_OK
+        };
     }
 
-    spi_slave_transaction_t *completed_transaction = nullptr;
 
-    esp_err_t ret = spi_slave_get_trans_result(
-        SPI_SLAVE_HOST,
-        &completed_transaction,
-        portMAX_DELAY
-    );  
-     /*
-     * The transaction has finished.
-     * Tell STM32 that the slave is no longer ready.
-     */
-    digitalWrite(SPI_PIN_READY, LOW);
+    /* Successful reception */
 
-    if (ret != ESP_OK)
-    {
-        Serial.printf(
-            "SPI receive error: %s\n",
-            esp_err_to_name(ret)
-        );
-
-        return false;
-    }
-
-    if (completed_transaction == nullptr)
-        return false;
-    Serial.printf("Actual bits: %u | Expected bits: %u\n",
-              (unsigned int)completed_transaction->trans_len,
-              (unsigned int)SPI_TRANSFER_BITS);
-    
-    if (completed_transaction->trans_len == 0 ||
-    completed_transaction->trans_len > SPI_TRANSFER_BITS)
-    {
-        Serial.printf(
-            "Invalid transfer length: %u bits\n",
-            (unsigned int)completed_transaction->trans_len
-        );
-
-        return false;
-    }
-
-    received_blocks++;
-
-    return true;
-}
-
-/* -------------------------------------------------
-   BUFFER ACCESS
-------------------------------------------------- */
-
-const uint8_t* SPI_Slave_GetBuffer()
-{
-    return rx_buffer;
-}
-
-/* -------------------------------------------------
-   STATISTICS
-------------------------------------------------- */
-
-uint32_t SPI_Slave_GetReceivedBlocks()
-{
-    return received_blocks;
+    return {
+        SPI_RxStatus::Complete,
+        rx_buffer,
+        actual_bits,
+        ESP_OK
+    };
 }
