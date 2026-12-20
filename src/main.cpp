@@ -2,15 +2,16 @@
 
 #include "spi_slave.h"
 #include "esp_err.h"
+#include "packet.h"
 
 
 /* ======================================================
    TEST CONFIGURATION
 ====================================================== */
 
-static constexpr uint32_t TEST_BLOCK_COUNT = 10000U;
+static constexpr uint32_t TEST_BLOCK_COUNT = 600U;
 
-static constexpr uint32_t REPORT_INTERVAL = 100U;
+static constexpr uint32_t REPORT_INTERVAL = 10U;
 
 static constexpr uint32_t TEST_IDLE_TIMEOUT_MS = 5000U;
 
@@ -33,10 +34,12 @@ static bool test_finished = false;
 
 static bool test_failed = false;
 
+static uint16_t decoded_samples[PACKET_SCT_SAMPLES];
+
 
 /* ======================================================
    SEQUENCE NUMBER DECODING
-====================================================== */
+====================================================== 
 
 static uint32_t DecodeSequence(
     const uint8_t *data
@@ -47,7 +50,7 @@ static uint32_t DecodeSequence(
         (static_cast<uint32_t>(data[1]) << 8) |
         (static_cast<uint32_t>(data[2]) << 16) |
         (static_cast<uint32_t>(data[3]) << 24);
-}
+} */
 
 
 /* ======================================================
@@ -75,53 +78,76 @@ static void FailTest()
    VALIDATE RECEIVED BLOCK
 ====================================================== */
 
-static bool ValidateBlock(
-    const uint8_t *data
-)
+static bool ValidateBlock(const uint8_t *data)
 {
-    uint32_t sequence = DecodeSequence(data);
+    PacketSctMeta meta;
 
+    PacketStatus status = Packet_DecodeSct(
+        data,
+        SPI_BLOCK_SIZE,
+        &meta,
+        decoded_samples
+    );
 
-    /* Validate sequence number */
-
-    if (sequence != expected_sequence)
+    if (status != PACKET_OK)
     {
         Serial.printf(
-            "Sequence error: expected=%lu received=%lu\r\n",
-
-            (unsigned long)expected_sequence,
-            (unsigned long)sequence
+            "Packet decoding error: %u\r\n",
+            (unsigned int)status
         );
 
         return false;
     }
 
-
-    /* Validate every payload byte */
-
-    for (
-        size_t i = 4;
-        i < SPI_BLOCK_SIZE;
-        i++
-    )
+    if (meta.session_id != 2U)
     {
-        uint8_t expected =
-            static_cast<uint8_t>(i + sequence);
+        Serial.println("Session error");
+        return false;
+    }
 
-        if (data[i] != expected)
-        {
-            Serial.printf(
-                "Payload error: seq=%lu index=%u "
-                "expected=0x%02X received=0x%02X\r\n",
+    if (meta.sequence != expected_sequence)
+    {
+        Serial.println("Sequence error");
+        return false;
+    }
 
-                (unsigned long)sequence,
-                (unsigned int)i,
-                (unsigned int)expected,
-                (unsigned int)data[i]
-            );
+    uint64_t expected_index =
+        (uint64_t)expected_sequence * PACKET_SCT_SAMPLES;
 
-            return false;
-        }
+    if (meta.first_sample_index != expected_index)
+    {
+        Serial.println("Sample index error");
+        return false;
+    }
+
+    if (meta.first_sample_time_us != expected_index * 250ULL)
+    {
+        Serial.println("Timestamp error");
+        return false;
+    }
+
+    /* Examine the received ADC values */
+
+    uint16_t minimum = 4095U;
+    uint16_t maximum = 0U;
+
+    for (uint32_t i = 0U; i < PACKET_SCT_SAMPLES; i++)
+    {
+        if (decoded_samples[i] < minimum)
+            minimum = decoded_samples[i];
+
+        if (decoded_samples[i] > maximum)
+            maximum = decoded_samples[i];
+    }
+
+    if ((meta.sequence % REPORT_INTERVAL) == 0U)
+    {
+        Serial.printf(
+            "SCT | Packet: %lu | ADC Min: %u | Max: %u\r\n",
+            (unsigned long)meta.sequence,
+            (unsigned int)minimum,
+            (unsigned int)maximum
+        );
     }
 
     return true;
